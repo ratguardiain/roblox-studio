@@ -36,8 +36,23 @@ const AXIS_VEC = {
 
 const MATERIALS = ["Plastic", "Neon", "Metal", "Wood", "Glass"];
 
+// Physics defaults for 3D parts. Forces are continuous while Play mode is running.
+const DEFAULT_PART_PHYSICS = {
+  anchored: false,
+  mass: 1,
+  forceX: 0,
+  forceY: 0,
+  forceZ: 0,
+  friction: 0.6,
+  restitution: 0.05,
+};
+
+const PHYSICS_GRAVITY = 24; // world units per second squared
+
 let idCounter = 1;
 const nextId = () => idCounter++;
+// make sure freshly generated ids never collide with ids brought back from a save / undo step
+const reserveId = (n) => { if (Number.isFinite(n) && n >= idCounter) idCounter = n + 1; };
 
 // ----------------------------- geometry helpers -----------------------------
 
@@ -334,7 +349,8 @@ function propsToLines(props) {
   Object.entries(props || {}).forEach(([k, v]) => {
     if (v == null) return;
     const label = k.charAt(0).toUpperCase() + k.slice(1);
-    lines.push(`${label}: ${String(v).replace(/\\/g, "\\\\").replace(/\n/g, "\\n")}`);
+    const text = typeof v === "object" ? "@json:" + JSON.stringify(v) : String(v);
+    lines.push(`${label}: ${text.replace(/\\/g, "\\\\").replace(/\n/g, "\\n")}`);
   });
   return lines;
 }
@@ -342,10 +358,12 @@ function propsToLines(props) {
 function kvToProps(parsed) {
   const props = {};
   Object.entries(parsed).forEach(([k, rawV]) => {
-    if (k === "Type" || k === "Name") return;
+    if (k === "Type" || k === "Name" || k === "Id") return;
     const lower = k.charAt(0).toLowerCase() + k.slice(1);
     const v = rawV.replace(/\\(n|\\)/g, (m, c) => (c === "n" ? "\n" : "\\"));
-    if (v === "true") props[lower] = true;
+    if (v.startsWith("@json:")) {
+      try { props[lower] = JSON.parse(v.slice(6)); } catch (e) { props[lower] = null; }
+    } else if (v === "true") props[lower] = true;
     else if (v === "false") props[lower] = false;
     else if (v !== "" && !Number.isNaN(Number(v))) props[lower] = Number(v);
     else props[lower] = v;
@@ -567,6 +585,501 @@ function collectLightingEffects(trees) {
   if (bloom > 0) parts.push(`brightness(${(1 + bloom * 0.25).toFixed(2)}) saturate(${(1 + bloom * 0.15).toFixed(2)})`);
   if (gray > 0) parts.push(`grayscale(${gray}%)`);
   return parts.length ? parts.join(" ") : "none";
+}
+
+// A small built-in rigid-body solver for the editor's Three.js parts.
+// Oriented-box SAT avoids the large rotated AABBs that previously caused parts
+// to snag on corners and appear to float. Off-center collision impulses create
+// angular velocity, so unanchored parts can tip, tumble, and roll.
+function physicsHalfSizes(mesh) {
+  return new THREE.Vector3(Math.abs(mesh.scale.x) * 0.5, Math.abs(mesh.scale.y) * 0.5, Math.abs(mesh.scale.z) * 0.5);
+}
+
+function physicsWorldAxes(mesh) {
+  return [
+    new THREE.Vector3(1, 0, 0).applyQuaternion(mesh.quaternion).normalize(),
+    new THREE.Vector3(0, 1, 0).applyQuaternion(mesh.quaternion).normalize(),
+    new THREE.Vector3(0, 0, 1).applyQuaternion(mesh.quaternion).normalize(),
+  ];
+}
+
+function physicsOBB(mesh) {
+  return { center: mesh.position, half: physicsHalfSizes(mesh), axes: physicsWorldAxes(mesh) };
+}
+
+// Get the center of a box's supporting face/edge in a direction. Components
+// perpendicular to the direction stay centered instead of selecting an
+// arbitrary corner, yielding a more useful contact point for impact torque.
+function physicsSupportPoint(obb, direction) {
+  const point = obb.center.clone();
+  for (let i = 0; i < 3; i++) {
+    const projection = direction.dot(obb.axes[i]);
+    if (Math.abs(projection) > 1e-6) {
+      point.addScaledVector(obb.axes[i], Math.sign(projection) * obb.half.getComponent(i));
+    }
+  }
+  return point;
+}
+
+function physicsBoxCorners(obb) {
+  const corners = [];
+  for (const sx of [-1, 1]) {
+    for (const sy of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        corners.push(
+          obb.center.clone()
+            .addScaledVector(obb.axes[0], sx * obb.half.x)
+            .addScaledVector(obb.axes[1], sy * obb.half.y)
+            .addScaledVector(obb.axes[2], sz * obb.half.z)
+        );
+      }
+    }
+  }
+  return corners;
+}
+
+function physicsPointInOBB(point, obb, slack) {
+  const d = point.clone().sub(obb.center);
+  return (
+    Math.abs(d.dot(obb.axes[0])) <= obb.half.x + slack &&
+    Math.abs(d.dot(obb.axes[1])) <= obb.half.y + slack &&
+    Math.abs(d.dot(obb.axes[2])) <= obb.half.z + slack
+  );
+}
+
+// 2D convex hull (monotone chain) on the ground plane, and a point-inside test — used to decide
+// whether a body's center of mass is actually over the contacts that hold it up.
+function physicsHull2D(points) {
+  const pts = points.map((p) => [p.x, p.z]).sort((u, v) => (u[0] === v[0] ? u[1] - v[1] : u[0] - v[0]));
+  if (pts.length < 3) return pts;
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 1e-9) lower.pop();
+    lower.push(p);
+  }
+  const upper = [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 1e-9) upper.pop();
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
+function physicsCenterIsSupported(centerX, centerZ, supportPoints) {
+  const hull = physicsHull2D(supportPoints);
+  if (hull.length < 3) return false; // one or two contact points can't hold a body up
+  for (let i = 0; i < hull.length; i++) {
+    const a = hull[i];
+    const b = hull[(i + 1) % hull.length];
+    if ((b[0] - a[0]) * (centerZ - a[1]) - (b[1] - a[1]) * (centerX - a[0]) < -1e-4) return false;
+  }
+  return true;
+}
+
+// Separating Axis Theorem for two oriented boxes. The selected minimum-overlap
+// axis is the approximate contact normal, directed from B toward A.
+function physicsOBBCollision(meshA, meshB) {
+  const a = physicsOBB(meshA);
+  const b = physicsOBB(meshB);
+  const centerDelta = a.center.clone().sub(b.center);
+  const candidateAxes = [...a.axes, ...b.axes];
+  for (const axisA of a.axes) {
+    for (const axisB of b.axes) candidateAxes.push(new THREE.Vector3().crossVectors(axisA, axisB));
+  }
+
+  let minimumOverlap = Infinity;
+  let bestNormal = null;
+  let bestIndex = -1;
+  for (let candidateIndex = 0; candidateIndex < candidateAxes.length; candidateIndex++) {
+    const candidate = candidateAxes[candidateIndex];
+    if (candidate.lengthSq() < 1e-9) continue; // parallel axes have no unique cross axis
+    const axis = candidate.clone().normalize();
+    const radiusA = a.half.x * Math.abs(axis.dot(a.axes[0])) + a.half.y * Math.abs(axis.dot(a.axes[1])) + a.half.z * Math.abs(axis.dot(a.axes[2]));
+    const radiusB = b.half.x * Math.abs(axis.dot(b.axes[0])) + b.half.y * Math.abs(axis.dot(b.axes[1])) + b.half.z * Math.abs(axis.dot(b.axes[2]));
+    const signedDistance = centerDelta.dot(axis);
+    const overlap = radiusA + radiusB - Math.abs(signedDistance);
+    if (overlap <= 0) return null;
+    if (overlap < minimumOverlap) {
+      minimumOverlap = overlap;
+      bestNormal = axis;
+      bestIndex = candidateIndex;
+      if (signedDistance < 0) bestNormal.negate();
+    }
+  }
+
+  if (!bestNormal) return null;
+  const pointA = physicsSupportPoint(a, bestNormal.clone().negate());
+  const pointB = physicsSupportPoint(b, bestNormal);
+
+  // Use the smaller collider's support point for the tangential contact location.
+  // Averaging support points is unstable for a huge Baseplate: its support-face
+  // centre may be far from the impact and create an enormous, artificial lever arm.
+  const volumeA = a.half.x * a.half.y * a.half.z;
+  const volumeB = b.half.x * b.half.y * b.half.z;
+  const contactPoint = (volumeA <= volumeB ? pointA : pointB).clone();
+  const contactPlane = (pointA.dot(bestNormal) + pointB.dot(bestNormal)) * 0.5;
+  contactPoint.addScaledVector(bestNormal, contactPlane - contactPoint.dot(bestNormal));
+
+  // Contact manifold = the real touching patch. For a face hit we clip the incident face against the
+  // reference face's sides, which gives the exact overlap polygon (including points where one box's
+  // edge crosses the other's face). A box hanging over an edge therefore only has contact on the
+  // supported side, impulses there create torque, and the box tips instead of balancing on an
+  // imaginary center point. Edge-against-edge hits fall back to a single contact point.
+  const slack = Math.min(0.25, minimumOverlap * 1.25 + 0.02);
+  let points = [];
+  const flatten = (p) => p.clone().addScaledVector(bestNormal, contactPlane - p.dot(bestNormal));
+  if (bestIndex >= 0 && bestIndex < 6) {
+    const refIsA = bestIndex < 3;
+    const ref = refIsA ? a : b;
+    const inc = refIsA ? b : a;
+    const refAxisIndex = bestIndex % 3;
+    // outward normal of the reference face points toward the other box
+    const refNormal = ref.axes[refAxisIndex].clone();
+    const towardOther = refIsA ? bestNormal.clone().negate() : bestNormal.clone();
+    if (refNormal.dot(towardOther) < 0) refNormal.negate();
+    const refCenter = ref.center.clone().addScaledVector(refNormal, ref.half.getComponent(refAxisIndex));
+    // incident face: the face of the other box that points most directly back at the reference face
+    let incAxisIndex = 0;
+    let incSign = 1;
+    let bestDot = Infinity;
+    for (let k = 0; k < 3; k++) {
+      for (const sign of [-1, 1]) {
+        const d = inc.axes[k].dot(refNormal) * sign;
+        if (d < bestDot) { bestDot = d; incAxisIndex = k; incSign = sign; }
+      }
+    }
+    const incNormal = inc.axes[incAxisIndex].clone().multiplyScalar(incSign);
+    const incCenter = inc.center.clone().addScaledVector(incNormal, inc.half.getComponent(incAxisIndex));
+    const pAxisIndex = (incAxisIndex + 1) % 3;
+    const qAxisIndex = (incAxisIndex + 2) % 3;
+    const pv = inc.axes[pAxisIndex].clone().multiplyScalar(inc.half.getComponent(pAxisIndex));
+    const qv = inc.axes[qAxisIndex].clone().multiplyScalar(inc.half.getComponent(qAxisIndex));
+    let polygon = [
+      incCenter.clone().add(pv).add(qv),
+      incCenter.clone().sub(pv).add(qv),
+      incCenter.clone().sub(pv).sub(qv),
+      incCenter.clone().add(pv).sub(qv),
+    ];
+    // Sutherland–Hodgman clip against the reference face's four side planes
+    for (let k = 0; k < 3 && polygon.length; k++) {
+      if (k === refAxisIndex) continue;
+      for (const sign of [-1, 1]) {
+        const dir = ref.axes[k].clone().multiplyScalar(sign);
+        const limit = ref.half.getComponent(k);
+        const dist = (pt) => pt.clone().sub(ref.center).dot(dir) - limit; // <= 0 means inside
+        const clipped = [];
+        for (let i = 0; i < polygon.length; i++) {
+          const cur = polygon[i];
+          const prev = polygon[(i + polygon.length - 1) % polygon.length];
+          const dc = dist(cur);
+          const dp = dist(prev);
+          if (dc <= 0) {
+            if (dp > 0) clipped.push(prev.clone().lerp(cur, dp / (dp - dc)));
+            clipped.push(cur);
+          } else if (dp <= 0) {
+            clipped.push(prev.clone().lerp(cur, dp / (dp - dc)));
+          }
+        }
+        polygon = clipped;
+        if (!polygon.length) break;
+      }
+    }
+    // keep only the points that are actually touching / sunk into the reference face
+    polygon.forEach((pt) => {
+      if (pt.clone().sub(refCenter).dot(refNormal) <= slack) {
+        const flat = flatten(pt);
+        if (!points.some((q) => q.distanceToSquared(flat) < 1e-6)) points.push(flat);
+      }
+    });
+  }
+  if (points.length === 0) {
+    // corner-first hits where the clip found nothing: use corners that are inside the other box
+    const addPoint = (corner) => {
+      const flat = flatten(corner);
+      if (!points.some((q) => q.distanceToSquared(flat) < 1e-6)) points.push(flat);
+    };
+    physicsBoxCorners(a).forEach((corner) => { if (physicsPointInOBB(corner, b, slack)) addPoint(corner); });
+    physicsBoxCorners(b).forEach((corner) => { if (physicsPointInOBB(corner, a, slack)) addPoint(corner); });
+  }
+  if (points.length === 0) points.push(contactPoint); // edge-against-edge hits
+  return { normal: bestNormal, penetration: minimumOverlap, contactPoint, points };
+}
+
+// Approximate the inverse inertia tensor of a box in world coordinates. This
+// uses the part's scaled dimensions and rotates torque into/out of local space.
+function physicsApplyInverseInertia(body, torque) {
+  if (!body || body.anchored || !body.mesh || !torque) return new THREE.Vector3();
+  const sizeX = Math.max(0.01, Math.abs(body.mesh.scale.x));
+  const sizeY = Math.max(0.01, Math.abs(body.mesh.scale.y));
+  const sizeZ = Math.max(0.01, Math.abs(body.mesh.scale.z));
+  const mass = body.mass;
+  let ix = (mass / 12) * (sizeY * sizeY + sizeZ * sizeZ);
+  let iy = (mass / 12) * (sizeX * sizeX + sizeZ * sizeZ);
+  let iz = (mass / 12) * (sizeX * sizeX + sizeY * sizeY);
+  if (body.meta.type === "sphere") {
+    // Ellipsoid approximation of the inertia tensor for a scaled sphere.
+    ix *= 0.6;
+    iy *= 0.6;
+    iz *= 0.6;
+  }
+  const localTorque = torque.clone().applyQuaternion(body.mesh.quaternion.clone().invert());
+  localTorque.set(localTorque.x / Math.max(ix, 1e-5), localTorque.y / Math.max(iy, 1e-5), localTorque.z / Math.max(iz, 1e-5));
+  return localTorque.applyQuaternion(body.mesh.quaternion);
+}
+
+function physicsPointVelocity(body, point) {
+  const linear = body.velocity ? body.velocity.clone() : new THREE.Vector3();
+  if (!body.angularVelocity) return linear;
+  const lever = point.clone().sub(body.mesh.position);
+  return linear.add(new THREE.Vector3().crossVectors(body.angularVelocity, lever));
+}
+
+function physicsAngularEffectiveMass(body, lever, axis) {
+  if (!body || body.anchored) return 0;
+  const torque = new THREE.Vector3().crossVectors(lever, axis);
+  const angularDelta = physicsApplyInverseInertia(body, torque);
+  const pointVelocityDelta = new THREE.Vector3().crossVectors(angularDelta, lever);
+  return Math.max(0, axis.dot(pointVelocityDelta));
+}
+
+function physicsApplyImpulse(body, impulse, contactPoint) {
+  if (!body || body.anchored) return;
+  body.velocity.addScaledVector(impulse, body.inverseMass);
+  const lever = contactPoint.clone().sub(body.mesh.position);
+  const angularImpulse = new THREE.Vector3().crossVectors(lever, impulse);
+  body.angularVelocity.add(physicsApplyInverseInertia(body, angularImpulse));
+  body.angularVelocity.clampLength(0, 24);
+}
+
+function simulatePhysicsSubstep(objectMetas, meshMap, trees, velocities, angularVelocities, dt) {
+  if (dt <= 0) return;
+
+  const constrainedIds = new Set();
+  Object.values(trees || {}).forEach((list) => {
+    treeForEach(list || [], (node) => {
+      if ((node.type === "weld" || node.type === "bone") && node.props && node.props.part1 != null) {
+        const id = Number(node.props.part1);
+        if (Number.isFinite(id)) constrainedIds.add(id);
+      }
+    });
+  });
+
+  const bodies = objectMetas
+    .filter((meta) => {
+      const mesh = meshMap.get(meta.id);
+      return !!mesh && mesh.visible;
+    })
+    .map((meta) => {
+      const mesh = meshMap.get(meta.id);
+      // Keep old projects working: a legacy Baseplate is static even if it has
+      // no saved Anchored property yet.
+      const anchored = meta.anchored === true || constrainedIds.has(meta.id);
+      const mass = Math.max(0.1, Number(meta.mass) || 1);
+      let velocity = null;
+      let angularVelocity = null;
+      if (anchored) {
+        velocities.delete(meta.id);
+        angularVelocities.delete(meta.id);
+      } else {
+        velocity = velocities.get(meta.id);
+        if (!velocity) {
+          velocity = new THREE.Vector3();
+          velocities.set(meta.id, velocity);
+        }
+        angularVelocity = angularVelocities.get(meta.id);
+        if (!angularVelocity) {
+          angularVelocity = new THREE.Vector3();
+          angularVelocities.set(meta.id, angularVelocity);
+        }
+      }
+      return {
+        meta,
+        mesh,
+        anchored,
+        mass,
+        inverseMass: anchored ? 0 : 1 / mass,
+        velocity,
+        angularVelocity,
+        friction: Math.max(0, Math.min(1, Number(meta.friction ?? DEFAULT_PART_PHYSICS.friction))),
+        restitution: Math.max(0, Math.min(1, Number(meta.restitution ?? DEFAULT_PART_PHYSICS.restitution))),
+        supported: false,
+        supportPoints: [],
+      };
+    });
+
+  // Semi-implicit Euler integration: forces and gravity update linear velocity,
+  // while angular velocity rotates the part around its center of mass.
+  bodies.forEach((body) => {
+    if (body.anchored) return;
+    const { meta, velocity, angularVelocity, mass, mesh } = body;
+    velocity.x += (Number(meta.forceX) || 0) / mass * dt;
+    velocity.y += (-PHYSICS_GRAVITY + (Number(meta.forceY) || 0) / mass) * dt;
+    velocity.z += (Number(meta.forceZ) || 0) / mass * dt;
+    // A finite speed cap plus adaptive substeps prevents fast parts tunnelling
+    // through the Baseplate or other thin colliders.
+    velocity.clampLength(0, 120);
+    mesh.position.addScaledVector(velocity, dt);
+
+    const angularSpeed = angularVelocity.length();
+    if (angularSpeed > 1e-6) {
+      const angle = Math.min(angularSpeed * dt, 0.5); // guard large frame stalls
+      const deltaRotation = new THREE.Quaternion().setFromAxisAngle(angularVelocity.clone().normalize(), angle);
+      mesh.quaternion.premultiply(deltaRotation).normalize();
+    }
+    // Angular damping is applied after contacts below, when we know whether the
+    // body is resting against a supporting surface.
+  });
+
+  // Several contact passes reduce sinking and stabilize stacks. Rotational
+  // impulses let off-center hits turn the part instead of pinning a corner.
+  // Sequential-impulse solver with accumulated (clamped) normal impulses per contact point. Because a
+  // later point can take back part of an earlier point's impulse, the load spreads across the whole
+  // touching patch — a box whose weight is over its support settles instead of spinning off, and a
+  // box that is only partly supported still rotates about the edge it is leaning on.
+  const accumulated = new Map();
+  const approach = new Map();
+  for (let iteration = 0; iteration < 10; iteration++) {
+    for (let i = 0; i < bodies.length; i++) {
+      const a = bodies[i];
+      for (let j = i + 1; j < bodies.length; j++) {
+        const b = bodies[j];
+        const inverseMassSum = a.inverseMass + b.inverseMass;
+        if (inverseMassSum <= 0) continue;
+
+        const collision = physicsOBBCollision(a.mesh, b.mesh);
+        if (!collision) continue;
+        const { normal, penetration, points } = collision;
+
+        // Remember contacts that can support an object's weight. The normal
+        // points from B toward A, matching the position-correction directions.
+        if (!a.anchored && normal.y > 0.55) { a.supported = true; a.supportPoints.push(...points); }
+        if (!b.anchored && normal.y < -0.55) { b.supported = true; b.supportPoints.push(...points); }
+
+        // positional correction is spread over the iterations so it can't launch bodies
+        const correction = (penetration + 0.001) * (iteration === 0 ? 0.6 : 0.2);
+        if (!a.anchored) a.mesh.position.addScaledVector(normal, correction * a.inverseMass / inverseMassSum);
+        if (!b.anchored) b.mesh.position.addScaledVector(normal, -correction * b.inverseMass / inverseMassSum);
+
+        for (let pi = 0; pi < points.length; pi++) {
+          const contactPoint = points[pi];
+          const key = i + ":" + j + ":" + pi;
+          const leverA = contactPoint.clone().sub(a.mesh.position);
+          const leverB = contactPoint.clone().sub(b.mesh.position);
+          let relativeVelocity = physicsPointVelocity(a, contactPoint).sub(physicsPointVelocity(b, contactPoint));
+          const velocityAlongNormal = relativeVelocity.dot(normal);
+          if (!approach.has(key)) approach.set(key, velocityAlongNormal);
+          const approachSpeed = approach.get(key);
+          const bounce = Math.max(a.restitution, b.restitution);
+          // only genuinely fast impacts bounce; slow contacts just stop
+          const targetVelocity = approachSpeed < -1.5 ? -bounce * approachSpeed : 0;
+          const impulseDenominator = inverseMassSum
+            + physicsAngularEffectiveMass(a, leverA, normal)
+            + physicsAngularEffectiveMass(b, leverB, normal);
+          if (impulseDenominator <= 1e-8) continue;
+
+          const previousTotal = accumulated.get(key) || 0;
+          const newTotal = Math.max(0, previousTotal + (targetVelocity - velocityAlongNormal) / impulseDenominator);
+          const applied = newTotal - previousTotal;
+          accumulated.set(key, newTotal);
+          if (applied !== 0) {
+            const impulse = normal.clone().multiplyScalar(applied);
+            physicsApplyImpulse(a, impulse, contactPoint);
+            physicsApplyImpulse(b, impulse.clone().negate(), contactPoint);
+          }
+
+          // Friction uses point velocity too, so a sliding contact can create spin rather than
+          // merely changing the object's linear velocity. It is limited by the load on this point.
+          if (newTotal > 0) {
+            relativeVelocity = physicsPointVelocity(a, contactPoint).sub(physicsPointVelocity(b, contactPoint));
+            const tangent = relativeVelocity.clone().addScaledVector(normal, -relativeVelocity.dot(normal));
+            if (tangent.lengthSq() > 1e-8) {
+              tangent.normalize();
+              const tangentDenominator = inverseMassSum
+                + physicsAngularEffectiveMass(a, leverA, tangent)
+                + physicsAngularEffectiveMass(b, leverB, tangent);
+              if (tangentDenominator > 1e-8) {
+                let frictionImpulse = -relativeVelocity.dot(tangent) / tangentDenominator;
+                const maxFriction = newTotal * Math.sqrt(a.friction * b.friction);
+                frictionImpulse = Math.max(-maxFriction, Math.min(maxFriction, frictionImpulse));
+                const impulse = tangent.multiplyScalar(frictionImpulse);
+                physicsApplyImpulse(a, impulse, contactPoint);
+                physicsApplyImpulse(b, impulse.clone().negate(), contactPoint);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Settle supported bodies instead of allowing tiny repeated contacts to keep
+  // adding spin forever. Airborne spin decays gently; ground contact applies
+  // stronger angular/linear damping and removes residual downward motion.
+  bodies.forEach((body) => {
+    if (body.anchored) return;
+    const { velocity, angularVelocity, supported, friction } = body;
+    // Only treat the body as resting if its center of mass is above the contacts holding it.
+    // Otherwise (hanging over an edge, balanced on a corner or a post) it keeps its speed and
+    // spin so gravity can tip it over and it keeps falling.
+    const resting = supported && physicsCenterIsSupported(body.mesh.position.x, body.mesh.position.z, body.supportPoints);
+    if (resting) {
+      const groundDamping = Math.exp(-5.0 * dt);
+      angularVelocity.multiplyScalar(groundDamping);
+      velocity.x *= Math.exp(-(1.5 + friction * 3.0) * dt);
+      velocity.z *= Math.exp(-(1.5 + friction * 3.0) * dt);
+      if (velocity.y < 0 || Math.abs(velocity.y) < 0.22) velocity.y = 0;
+      if (angularVelocity.lengthSq() < 0.0144) angularVelocity.set(0, 0, 0); // < 0.12 rad/s
+      if (velocity.x * velocity.x + velocity.z * velocity.z < 0.0025) {
+        velocity.x = 0;
+        velocity.z = 0;
+      }
+    } else {
+      angularVelocity.multiplyScalar(Math.exp(-0.7 * dt));
+      if (angularVelocity.lengthSq() < 0.0064) angularVelocity.set(0, 0, 0); // < 0.08 rad/s
+    }
+  });
+}
+
+// Adaptively substep the simulation. The previous single large frame step could
+// move a part from above the floor to below it without any overlap being tested.
+function simulatePhysicsStep(objectMetas, meshMap, trees, velocities, angularVelocities, dt) {
+  if (dt <= 0) return;
+  let smallestDimension = Infinity;
+  let fastestPointSpeed = 0;
+
+  objectMetas.forEach((meta) => {
+    const mesh = meshMap.get(meta.id);
+    if (!mesh || !mesh.visible) return;
+    const half = physicsHalfSizes(mesh);
+    smallestDimension = Math.min(smallestDimension, half.x * 2, half.y * 2, half.z * 2);
+    if (meta.anchored === true) return;
+    const mass = Math.max(0.1, Number(meta.mass) || 1);
+    const velocity = velocities.get(meta.id) || new THREE.Vector3();
+    const angularVelocity = angularVelocities.get(meta.id) || new THREE.Vector3();
+    const accel = new THREE.Vector3(
+      (Number(meta.forceX) || 0) / mass,
+      -PHYSICS_GRAVITY + (Number(meta.forceY) || 0) / mass,
+      (Number(meta.forceZ) || 0) / mass
+    );
+    const estimatedLinearSpeed = Math.min(120, velocity.clone().addScaledVector(accel, dt).length());
+    const estimatedAngularPointSpeed = angularVelocity.length() * half.length();
+    fastestPointSpeed = Math.max(fastestPointSpeed, estimatedLinearSpeed + estimatedAngularPointSpeed);
+  });
+
+  if (!Number.isFinite(smallestDimension)) smallestDimension = 1;
+  // Keep displacement below roughly a quarter of the thinnest visible collider.
+  const maxTravel = Math.max(0.025, Math.min(0.35, smallestDimension * 0.25));
+  const byTime = Math.ceil(dt / (1 / 120));
+  const byDistance = Math.ceil((fastestPointSpeed * dt) / maxTravel);
+  const substeps = Math.max(1, Math.min(64, Math.max(byTime, byDistance)));
+  const subDt = dt / substeps;
+  for (let step = 0; step < substeps; step++) {
+    simulatePhysicsSubstep(objectMetas, meshMap, trees, velocities, angularVelocities, subDt);
+  }
 }
 
 // ----------------------------- icons (tiny inline svg) -----------------------------
@@ -1074,6 +1587,11 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
   const [snap, setSnap] = useState({ move: 0, rotate: 0, scale: 0 }); // 0 = off, else the increment
   const [centerTab, setCenterTab] = useState("viewport"); // "viewport" | "script"
   const [openScript, setOpenScript] = useState(null); // { service, id } of the script open in the code editor tab
+  const [editMenuOpen, setEditMenuOpen] = useState(false);
+  const [editMenuPos, setEditMenuPos] = useState({ left: 0, top: 0 });
+  const editButtonRef = useRef(null);
+  const historyRef = useRef({ stack: [], index: -1 });
+  const [historyVersion, setHistoryVersion] = useState(0);
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const [fileMenuPos, setFileMenuPos] = useState({ left: 0, top: 0 });
   const fileButtonRef = useRef(null);
@@ -1111,6 +1629,7 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
   const [fireToast, setFireToast] = useState(null);
   const fireToastTimeoutRef = useRef(null);
   const testRigRef = useRef(null); // spawned play-test rig, so Stop can clean it up
+  const physicsRef = useRef({ velocities: new Map(), angularVelocities: new Map(), startTransforms: new Map() });
   const dragPartIdRef = useRef(null);
   const dragExtraRef = useRef(null); // { service, id }
 
@@ -1615,7 +2134,7 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
     meshMapRef.current.set(id, mesh);
 
     const label = type.charAt(0).toUpperCase() + type.slice(1);
-    setObjects((prev) => [...prev, { id, name: label, type, color: COLORS.defaultPartColor, material: "Plastic", parentExtraId: null, homeService: "Workspace", surfaceTexture: "default" }]);
+    setObjects((prev) => [...prev, { id, name: label, type, color: COLORS.defaultPartColor, material: "Plastic", parentExtraId: null, homeService: "Workspace", surfaceTexture: "default", ...DEFAULT_PART_PHYSICS }]);
     selectObject(id);
   }, [selectObject]);
 
@@ -1637,7 +2156,7 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
     sceneRef.current.add(mesh);
     meshMapRef.current.set(id, mesh);
     const parentId = parentExtraId == null ? null : parentExtraId;
-    setObjects((prev) => [...prev, { id, name: "HumanoidRootPart", type: "block", color, material: "Plastic", parentExtraId: parentId, homeService: service || "Workspace", surfaceTexture: "default", visibility: 35 }]);
+    setObjects((prev) => [...prev, { id, name: "HumanoidRootPart", type: "block", color, material: "Plastic", parentExtraId: parentId, homeService: service || "Workspace", surfaceTexture: "default", visibility: 35, ...DEFAULT_PART_PHYSICS }]);
     if (parentId != null) setExpandedExtra((prev) => ({ ...prev, [parentId]: true }));
     selectObject(id);
   }, [selectObject]);
@@ -1680,7 +2199,7 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
       mesh.position.set(spec.pos[0] + ox, spec.pos[1], spec.pos[2] + oz);
       sceneRef.current.add(mesh);
       meshMapRef.current.set(id, mesh);
-      return { id, name: spec.name, type: "block", color: gray, material: "Plastic", parentExtraId: modelId, homeService: "Workspace", surfaceTexture: "default", visibility: spec.transparent ? 35 : 100 };
+      return { id, name: spec.name, type: "block", color: gray, material: "Plastic", parentExtraId: modelId, homeService: "Workspace", surfaceTexture: "default", visibility: spec.transparent ? 35 : 100, ...DEFAULT_PART_PHYSICS };
     });
 
     setObjects((prev) => [...prev, ...newParts]);
@@ -1710,6 +2229,7 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
       const name = uniqueName(folderPath, meta.name);
       const lines = [
         "Type: Part",
+        `Id: ${meta.id}`,
         `PartType: ${meta.type}`,
         `Name: ${meta.name}`,
         `Position: ${round2(mesh.position.x)}, ${round2(mesh.position.y)}, ${round2(mesh.position.z)}`,
@@ -1719,6 +2239,13 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
         `Material: ${meta.material}`,
         `SurfaceTexture: ${meta.surfaceTexture || "default"}`,
         `Visibility: ${meta.visibility ?? 100}`,
+        `Anchored: ${meta.anchored === true}`,
+        `Mass: ${Math.max(0.1, Number(meta.mass) || DEFAULT_PART_PHYSICS.mass)}`,
+        `ForceX: ${Number(meta.forceX) || 0}`,
+        `ForceY: ${Number(meta.forceY) || 0}`,
+        `ForceZ: ${Number(meta.forceZ) || 0}`,
+        `Friction: ${Math.max(0, Math.min(1, Number(meta.friction ?? DEFAULT_PART_PHYSICS.friction)))}`,
+        `Restitution: ${Math.max(0, Math.min(1, Number(meta.restitution ?? DEFAULT_PART_PHYSICS.restitution)))}`,
       ];
       files.push({ path: `${folderPath}/${name}.txt`, content: lines.join("\n") + "\n" });
     };
@@ -1727,14 +2254,14 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
       if (CONTAINER_TYPES.includes(node.type)) {
         const dirName = uniqueName(folderPath, node.name);
         const newPath = `${folderPath}/${dirName}`;
-        files.push({ path: `${newPath}/_info.txt`, content: [`Type: ${node.type}`, `Name: ${node.name}`, ...propsToLines(node.props)].join("\n") + "\n" });
+        files.push({ path: `${newPath}/_info.txt`, content: [`Type: ${node.type}`, `Id: ${node.id}`, `Name: ${node.name}`, ...propsToLines(node.props)].join("\n") + "\n" });
         objectsRef.current.filter((o) => o.parentExtraId === node.id).forEach((meta) => writePart(meta, newPath));
         node.children.forEach((child) => writeNode(child, newPath));
       } else {
         // scripts save their code/language; bools/values save their state; everything else
         // saves whatever is in its props — position/size/rotation don't apply to these.
         const name = uniqueName(folderPath, node.name);
-        const lines = [`Type: ${node.type}`, `Name: ${node.name}`];
+        const lines = [`Type: ${node.type}`, `Id: ${node.id}`, `Name: ${node.name}`];
         lines.push(...propsToLines(node.props));
         files.push({ path: `${folderPath}/${name}.txt`, content: lines.join("\n") + "\n" });
         node.children.forEach((child) => writeNode(child, folderPath));
@@ -1762,7 +2289,7 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
   }, [showToast, collectProjectFiles]);
 
   // rebuilds the whole project from [{ path, content }] entries (used by Load Project and autosave restore)
-  const applyProjectEntries = useCallback((entries, lightingSaved) => {
+  const applyProjectEntries = useCallback((entries, lightingSaved, keepView) => {
     // make sure this save belongs to this kind of editor, and pick up the 2D camera if there is one
     let fileMode = "3d";
     let cameraSaved = null;
@@ -1786,6 +2313,20 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
 
     const newExtraTrees = {};
     SERVICE_KEYS[mode].forEach((k) => { newExtraTrees[k] = []; });
+    // keep the ids a save was made with (welds point at parts by id), without ever handing out a clash
+    entries.forEach((entry) => {
+      if (entry.content == null) return;
+      const m = /^Id:\s*(\d+)/m.exec(entry.content);
+      if (m) reserveId(Number(m[1]));
+    });
+    const usedIds = new Set();
+    const takeId = (raw) => {
+      const n = Number(raw);
+      if (Number.isInteger(n) && n > 0 && !usedIds.has(n)) { usedIds.add(n); return n; }
+      const fresh = nextId();
+      usedIds.add(fresh);
+      return fresh;
+    };
     const newParts = [];
 
     // group entries by top-level service, then by folder path within that service
@@ -1813,7 +2354,7 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
         const infoEntry = entriesForService.find((e) => e.segments.join("/") === pathSegs.join("/") + "/_info.txt");
         const info = infoEntry ? parseKeyValueText(infoEntry.content) : {};
         const node = {
-          id: nextId(),
+          id: takeId(info.Id),
           type: info.Type || "folder",
           name: info.Name || pathSegs[pathSegs.length - 1],
           children: [],
@@ -1841,10 +2382,13 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
           const [rx, ry, rz] = (parsed.Rotation || "0,0,0").split(",").map((n) => parseFloat(n) || 0);
           const color = parsed.Color || COLORS.defaultPartColor;
           const partType = parsed.PartType || "block";
-          const id = nextId();
+          const id = takeId(parsed.Id);
           const geometry = createGeometry(partType);
           const material = new THREE.MeshStandardMaterial({ color });
           const loadedVisibility = parsed.Visibility != null && !Number.isNaN(parseFloat(parsed.Visibility)) ? parseFloat(parsed.Visibility) : 100;
+          const loadedMass = Number.isFinite(parseFloat(parsed.Mass)) ? Math.max(0.1, parseFloat(parsed.Mass)) : DEFAULT_PART_PHYSICS.mass;
+          const loadedFriction = Number.isFinite(parseFloat(parsed.Friction)) ? Math.max(0, Math.min(1, parseFloat(parsed.Friction))) : DEFAULT_PART_PHYSICS.friction;
+          const loadedRestitution = Number.isFinite(parseFloat(parsed.Restitution)) ? Math.max(0, Math.min(1, parseFloat(parsed.Restitution))) : DEFAULT_PART_PHYSICS.restitution;
           material.userData.visibility = loadedVisibility;
           const mesh = new THREE.Mesh(geometry, material);
           mesh.castShadow = true;
@@ -1865,31 +2409,30 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
             homeService: service,
             surfaceTexture: parsed.SurfaceTexture || "default",
             visibility: loadedVisibility,
+            anchored: parsed.Anchored != null ? String(parsed.Anchored).toLowerCase() === "true" : String(parsed.Name || "").toLowerCase() === "baseplate",
+            mass: loadedMass,
+            forceX: Number.isFinite(parseFloat(parsed.ForceX)) ? parseFloat(parsed.ForceX) : 0,
+            forceY: Number.isFinite(parseFloat(parsed.ForceY)) ? parseFloat(parsed.ForceY) : 0,
+            forceZ: Number.isFinite(parseFloat(parsed.ForceZ)) ? parseFloat(parsed.ForceZ) : 0,
+            friction: loadedFriction,
+            restitution: loadedRestitution,
           });
         } else {
           const type = parsed.Type || "folder";
-          const props = {};
-          Object.entries(parsed).forEach(([k, rawV]) => {
-            let v = rawV;
-            if (k === "Type" || k === "Name") return;
-            const lower = k.charAt(0).toLowerCase() + k.slice(1);
-            v = v.replace(/\\(n|\\)/g, (m, c) => (c === "n" ? "\n" : "\\"));
-            if (v === "true") props[lower] = true;
-            else if (v === "false") props[lower] = false;
-            else if (v !== "" && !Number.isNaN(Number(v))) props[lower] = Number(v);
-            else props[lower] = v;
-          });
-          dir.children.push({ id: nextId(), type, name: parsed.Name || fname.replace(/\.txt$/, ""), children: [], props });
+          const props = kvToProps(parsed);
+          dir.children.push({ id: takeId(parsed.Id), type, name: parsed.Name || fname.replace(/\.txt$/, ""), children: [], props });
         }
       });
     });
 
     setExtraTrees({ Workspace: [], Lighting: [], StarterGui: [], StarterPlayer: [], Storage: [], Layers: [], ...newExtraTrees });
     setObjects(newParts);
-    setExpanded(mode === "2d" ? { layers: true, startergui: true } : { workspace: true });
-    const openAll = {};
-    if (mode === "2d") (newExtraTrees.Layers || []).forEach((l) => { openAll[l.id] = true; });
-    setExpandedExtra(openAll);
+    if (!keepView) {
+      setExpanded(mode === "2d" ? { layers: true, startergui: true } : { workspace: true });
+      const openAll = {};
+      if (mode === "2d") (newExtraTrees.Layers || []).forEach((l) => { openAll[l.id] = true; });
+      setExpandedExtra(openAll);
+    }
     if (cameraSaved) {
       setCamera2d({
         x: Number(cameraSaved.X) || 0,
@@ -1994,6 +2537,23 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
     );
   }, []);
 
+  const setPhysicsProp = useCallback((id, property, rawValue) => {
+    setObjects((prev) => prev.map((o) => {
+      if (o.id !== id) return o;
+      let value = rawValue;
+      if (property === "anchored") {
+        value = !!rawValue;
+      } else if (property === "mass") {
+        value = Math.max(0.1, Number(rawValue) || DEFAULT_PART_PHYSICS.mass);
+      } else if (property === "friction" || property === "restitution") {
+        value = Math.max(0, Math.min(1, Number(rawValue) || 0));
+      } else {
+        value = Number.isFinite(Number(rawValue)) ? Number(rawValue) : 0;
+      }
+      return { ...o, [property]: value };
+    }));
+  }, []);
+
   // ---------------- three.js setup (runs once) ----------------
   useEffect(() => {
     if (mode === "2d") return undefined; // the 2D editor has no 3D scene
@@ -2039,7 +2599,7 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
       mesh.position.set(0, -2, 0);
       scene.add(mesh);
       meshMapRef.current.set(id, mesh);
-      setObjects((prev) => [...prev, { id, name: "Baseplate", type: "block", color: baseColor, material: "Plastic", parentExtraId: null, homeService: "Workspace", surfaceTexture: "default" }]);
+      setObjects((prev) => [...prev, { id, name: "Baseplate", type: "block", color: baseColor, material: "Plastic", parentExtraId: null, homeService: "Workspace", surfaceTexture: "default", ...DEFAULT_PART_PHYSICS, anchored: true }]);
     }
 
     // initial sample part
@@ -2055,7 +2615,7 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
       mesh.position.set(0, 0.5, 0);
       scene.add(mesh);
       meshMapRef.current.set(id, mesh);
-      setObjects((prev) => [...prev, { id, name: "Part", type: "block", color: COLORS.defaultPartColor, material: "Plastic", parentExtraId: null, homeService: "Workspace", surfaceTexture: "default" }]);
+      setObjects((prev) => [...prev, { id, name: "Part", type: "block", color: COLORS.defaultPartColor, material: "Plastic", parentExtraId: null, homeService: "Workspace", surfaceTexture: "default", ...DEFAULT_PART_PHYSICS }]);
     }
 
     // ---------------- gizmos ----------------
@@ -2432,6 +2992,12 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
         }
       }
 
+      // Simulate only during Play. Editing mode remains stable so parts do not
+      // fall while the user is arranging a scene.
+      if (playModeRef.current) {
+        simulatePhysicsStep(objectsRef.current, meshMapRef.current, extraTreesRef.current, physicsRef.current.velocities, physicsRef.current.angularVelocities, dt);
+      }
+
       // apply Weld / Bone rigid constraints: Part1 follows Part0 at a fixed offset
       const trees = extraTreesRef.current;
       if (trees) {
@@ -2478,6 +3044,15 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
   const togglePlay = () => {
     const next = !playMode;
     if (next) {
+      const startTransforms = new Map();
+      meshMapRef.current.forEach((mesh, id) => {
+        startTransforms.set(id, {
+          position: mesh.position.clone(),
+          quaternion: mesh.quaternion.clone(),
+          scale: mesh.scale.clone(),
+        });
+      });
+      physicsRef.current = { velocities: new Map(), angularVelocities: new Map(), startTransforms };
       selectObject(null);
       // look for a rig template in StarterPlayer and spawn a live copy into Workspace to test with
       const rigNode = findRigNode(extraTrees.StarterPlayer || []);
@@ -2510,7 +3085,24 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
           clonedIds.push(newId);
           const lname = meta.name.trim().toLowerCase();
           if (lname === "humanoidrootpart" || lname === "torso") anchorPos = mesh.position.clone();
-          return { id: newId, name: meta.name, type: meta.type, color: meta.color, material: meta.material, parentExtraId: newModelId, surfaceTexture: meta.surfaceTexture || "default", visibility: meta.visibility ?? 100 };
+          return {
+            id: newId,
+            name: meta.name,
+            type: meta.type,
+            color: meta.color,
+            material: meta.material,
+            parentExtraId: newModelId,
+            surfaceTexture: meta.surfaceTexture || "default",
+            visibility: meta.visibility ?? 100,
+            ...DEFAULT_PART_PHYSICS,
+            anchored: meta.anchored === true,
+            mass: meta.mass ?? DEFAULT_PART_PHYSICS.mass,
+            forceX: meta.forceX ?? 0,
+            forceY: meta.forceY ?? 0,
+            forceZ: meta.forceZ ?? 0,
+            friction: meta.friction ?? DEFAULT_PART_PHYSICS.friction,
+            restitution: meta.restitution ?? DEFAULT_PART_PHYSICS.restitution,
+          };
         });
         if (!anchorPos) {
           const firstMesh = meshMapRef.current.get(clonedIds[0]);
@@ -2533,6 +3125,17 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
         testRigRef.current = null;
       }
     } else {
+      // Play is a sandbox: stopping it restores every pre-existing part to its
+      // editor transform and discards all runtime velocities.
+      physicsRef.current.startTransforms.forEach((saved, id) => {
+        const mesh = meshMapRef.current.get(id);
+        if (!mesh) return;
+        mesh.position.copy(saved.position);
+        mesh.quaternion.copy(saved.quaternion);
+        mesh.rotation.setFromQuaternion(saved.quaternion);
+        mesh.scale.copy(saved.scale);
+      });
+      physicsRef.current = { velocities: new Map(), angularVelocities: new Map(), startTransforms: new Map() };
       const rig = testRigRef.current;
       if (rig) {
         rig.partIds.forEach((id) => {
@@ -2663,6 +3266,79 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
     };
   }, [autosaveNow]);
 
+  // ---------------- undo / redo ----------------
+  // Every step is a full snapshot of the project (the same data a save file holds), recorded a
+  // moment after you stop changing things — so a whole drag or slider move is a single undo step.
+  const makeSnapshot = useCallback(() => {
+    const lightingNow =
+      sunRef.current && hemiRef.current
+        ? { brightness: sunRef.current.intensity, ambient: hemiRef.current.intensity, color: "#" + sunRef.current.color.getHexString() }
+        : null;
+    return JSON.stringify({ files: collectProjectFiles(), lighting: lightingNow });
+  }, [collectProjectFiles]);
+
+  const recordHistory = useCallback(() => {
+    if (!autosaveReadyRef.current || playModeRef.current) return;
+    const snap = makeSnapshot();
+    const h = historyRef.current;
+    if (h.stack[h.index] === snap) return;
+    h.stack = h.stack.slice(0, h.index + 1);
+    h.stack.push(snap);
+    if (h.stack.length > 60) h.stack.shift();
+    h.index = h.stack.length - 1;
+    setHistoryVersion((v) => v + 1);
+  }, [makeSnapshot]);
+
+  const stepHistory = useCallback((direction) => {
+    if (playModeRef.current) return;
+    recordHistory(); // capture anything changed in the last moment so it can be undone too
+    const h = historyRef.current;
+    const target = h.index + direction;
+    if (target < 0 || target >= h.stack.length) {
+      showToast(direction < 0 ? "Nothing to undo" : "Nothing to redo");
+      return;
+    }
+    h.index = target;
+    const data = JSON.parse(h.stack[target]);
+    applyProjectEntries(data.files, data.lighting, true);
+    setHistoryVersion((v) => v + 1);
+    showToast(direction < 0 ? "↩ Undo" : "↪ Redo");
+  }, [recordHistory, applyProjectEntries, showToast]);
+
+  const undo = useCallback(() => stepHistory(-1), [stepHistory]);
+  const redo = useCallback(() => stepHistory(1), [stepHistory]);
+
+  useEffect(() => {
+    if (!autosaveReadyRef.current || playMode) return undefined;
+    const t = setTimeout(recordHistory, 450);
+    return () => clearTimeout(t);
+  }, [objects, extraTrees, transform, lighting, camera2d, playMode, autosaveTick, recordHistory]);
+
+  // the very first snapshot (the project as it was when opened) is recorded straight away, so even a
+  // change made in the first moments can be undone
+  useEffect(() => {
+    if (autosaveTick > 0) recordHistory();
+  }, [autosaveTick, recordHistory]);
+
+  // Ctrl+Z undo, Ctrl+X redo (Ctrl+Y / Ctrl+Shift+Z also redo). Left alone while typing in a text box.
+  useEffect(() => {
+    const onKey = (e) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const el = document.activeElement;
+      const tag = el && el.tagName;
+      const typing = tag === "TEXTAREA" || (tag === "INPUT" && !["range", "checkbox", "color", "radio", "button", "file"].includes(el.type));
+      if (typing) return;
+      const k = e.key.toLowerCase();
+      if (k === "z" && !e.shiftKey) { e.preventDefault(); undo(); }
+      else if (k === "x" || k === "y" || (k === "z" && e.shiftKey)) { e.preventDefault(); redo(); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [undo, redo]);
+
+  const canUndo = historyVersion >= 0 && historyRef.current.index > 0 && !playMode;
+  const canRedo = historyVersion >= 0 && historyRef.current.index < historyRef.current.stack.length - 1 && !playMode;
+
   const selectedMeta = objects.find((o) => o.id === selectedId);
   const viewportFilter = collectLightingEffects(extraTrees);
   const guiElements = collectGuiElements(extraTrees, mode);
@@ -2741,6 +3417,20 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
             style={{ cursor: "pointer", color: fileMenuOpen ? COLORS.text : COLORS.textMuted }}
           >
             File
+          </span>
+          <span
+            ref={editButtonRef}
+            onClick={() => {
+              if (!editMenuOpen && editButtonRef.current) {
+                const rect = editButtonRef.current.getBoundingClientRect();
+                setEditMenuPos({ left: rect.left, top: rect.bottom + 4 });
+              }
+              setEditMenuOpen((o) => !o);
+            }}
+            title="Undo and redo"
+            style={{ cursor: "pointer", color: editMenuOpen ? COLORS.text : COLORS.textMuted }}
+          >
+            Edit
           </span>
           <span title="Studio-wide settings — rendering (OpenGL/Vulkan), lighting technology, performance">Studio</span>
         </div>
@@ -3379,6 +4069,71 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
                     </>
                   )}
 
+                  {["frame", "text", "button", "image"].includes(node.type) && (
+                    <>
+                      <PropField label="Position">
+                        <div style={{ display: "flex", gap: 5 }}>
+                          {[["x", "X"], ["y", "Y"]].map(([k, l]) => (
+                            <div key={k} style={{ flex: 1, display: "flex", alignItems: "center", background: "#1c1c1c", border: "1px solid " + COLORS.border, borderRadius: 3, overflow: "hidden" }}>
+                              <span style={{ padding: "0 5px", color: COLORS.textMuted, fontWeight: 700, fontSize: 10 }}>{l}</span>
+                              <input
+                                type="number"
+                                disabled={playMode}
+                                value={Math.round(props[k] ?? 0)}
+                                onChange={(e) => { const v = parseFloat(e.target.value); if (!Number.isNaN(v)) setExtraProp(svc, node.id, k, v); }}
+                                style={{ width: "100%", background: "transparent", border: "none", color: COLORS.text, fontSize: 11, padding: "4px 3px", outline: "none" }}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </PropField>
+                      <PropField label="Size">
+                        <div style={{ display: "flex", gap: 5 }}>
+                          {[["width", "W"], ["height", "H"]].map(([k, l]) => (
+                            <div key={k} style={{ flex: 1, display: "flex", alignItems: "center", background: "#1c1c1c", border: "1px solid " + COLORS.border, borderRadius: 3, overflow: "hidden" }}>
+                              <span style={{ padding: "0 5px", color: COLORS.textMuted, fontWeight: 700, fontSize: 10 }}>{l}</span>
+                              <input
+                                type="number"
+                                min="10"
+                                disabled={playMode}
+                                value={Math.round(props[k] ?? 100)}
+                                onChange={(e) => { const v = parseFloat(e.target.value); if (!Number.isNaN(v)) setExtraProp(svc, node.id, k, Math.max(10, v)); }}
+                                style={{ width: "100%", background: "transparent", border: "none", color: COLORS.text, fontSize: 11, padding: "4px 3px", outline: "none" }}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </PropField>
+                      <PropField label={`Rotation (${Math.round(props.rotation ?? 0)}°)`}>
+                        <input
+                          type="range"
+                          min="-180"
+                          max="180"
+                          step="1"
+                          disabled={playMode}
+                          value={Math.round(props.rotation ?? 0)}
+                          onChange={(e) => setExtraProp(svc, node.id, "rotation", parseFloat(e.target.value))}
+                          style={{ width: "100%" }}
+                        />
+                        <div style={{ display: "flex", gap: 5, marginTop: 6 }}>
+                          {[["⟲ 90°", -90], ["⟳ 90°", 90]].map(([label, delta]) => (
+                            <button
+                              key={label}
+                              disabled={playMode}
+                              onClick={() => setExtraProp(svc, node.id, "rotation", ((((Math.round(props.rotation ?? 0) + delta + 180) % 360) + 360) % 360) - 180)}
+                              style={{ ...typeBtnStyle, flexDirection: "row", flex: 1, width: "auto" }}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                          <button disabled={playMode} onClick={() => setExtraProp(svc, node.id, "rotation", 0)} style={{ ...typeBtnStyle, flexDirection: "row", flex: 1, width: "auto" }}>
+                            Reset
+                          </button>
+                        </div>
+                      </PropField>
+                    </>
+                  )}
+
                   {["frame", "text", "button", "image", "gui", "layer"].includes(node.type) && (
                     <PropField label={`Visibility (${props.visibility ?? 100}%)`}>
                       <input
@@ -3474,6 +4229,85 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
                   style={{ width: "100%" }}
                 />
               </PropField>
+
+              <div style={{ borderTop: "1px solid " + COLORS.border, paddingTop: 10, display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ fontSize: 12, fontWeight: 600, color: COLORS.text }}>Physics</div>
+                <PropField label="Anchored">
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: playMode ? "default" : "pointer" }}>
+                    <input
+                      type="checkbox"
+                      disabled={playMode}
+                      checked={selectedMeta.anchored === true}
+                      onChange={(e) => setPhysicsProp(selectedMeta.id, "anchored", e.target.checked)}
+                    />
+                    <span>Fixed in place (no gravity or force)</span>
+                  </label>
+                </PropField>
+
+                <PropField label="Mass">
+                  <input
+                    type="number"
+                    min="0.1"
+                    step="0.1"
+                    disabled={playMode || selectedMeta.anchored === true}
+                    value={selectedMeta.mass ?? DEFAULT_PART_PHYSICS.mass}
+                    onChange={(e) => setPhysicsProp(selectedMeta.id, "mass", e.target.value)}
+                    style={inputStyle}
+                  />
+                </PropField>
+
+                <PropField label="Continuous Force (X / Y / Z)">
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 5 }}>
+                    {[
+                      { axis: "X", key: "forceX" },
+                      { axis: "Y", key: "forceY" },
+                      { axis: "Z", key: "forceZ" },
+                    ].map(({ axis, key }) => (
+                      <label key={key} style={{ display: "flex", flexDirection: "column", gap: 3, color: COLORS.textMuted, fontSize: 10 }}>
+                        {axis}
+                        <input
+                          type="number"
+                          step="1"
+                          disabled={playMode || selectedMeta.anchored === true}
+                          value={selectedMeta[key] ?? 0}
+                          onChange={(e) => setPhysicsProp(selectedMeta.id, key, e.target.value)}
+                          style={{ ...inputStyle, padding: "5px 4px" }}
+                        />
+                      </label>
+                    ))}
+                  </div>
+                  <div style={{ color: COLORS.textMuted, fontSize: 10, marginTop: 4 }}>Force is applied continuously while Play is running.</div>
+                </PropField>
+
+                <PropField label={`Friction (${Number(selectedMeta.friction ?? DEFAULT_PART_PHYSICS.friction).toFixed(2)})`}>
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.05"
+                    disabled={playMode || selectedMeta.anchored === true}
+                    value={selectedMeta.friction ?? DEFAULT_PART_PHYSICS.friction}
+                    onChange={(e) => setPhysicsProp(selectedMeta.id, "friction", e.target.value)}
+                    style={{ width: "100%" }}
+                  />
+                </PropField>
+
+                <PropField label={`Bounciness (${Number(selectedMeta.restitution ?? DEFAULT_PART_PHYSICS.restitution).toFixed(2)})`}>
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.05"
+                    disabled={playMode || selectedMeta.anchored === true}
+                    value={selectedMeta.restitution ?? DEFAULT_PART_PHYSICS.restitution}
+                    onChange={(e) => setPhysicsProp(selectedMeta.id, "restitution", e.target.value)}
+                    style={{ width: "100%" }}
+                  />
+                </PropField>
+                <div style={{ color: COLORS.textMuted, fontSize: 10, lineHeight: 1.4 }}>
+                  Gravity is {PHYSICS_GRAVITY} units/s². Off-center impacts make unanchored parts rotate and tumble; anchored parts stay fixed.
+                </div>
+              </div>
             </div>
           )}
         </div>
@@ -3499,6 +4333,15 @@ function StudioEditor({ projectName, projectId, mode = "3d", onExit } = {}) {
 
       <ContextMenu menu={contextMenu} clipboard={clipboard} onAction={handleContextAction} onClose={closeContextMenu} mode2d={is2D} />
       <MoveToPicker target={moveToTarget} options={collectContainerOptions(extraTrees, SERVICES.map((sv) => sv.key))} onPick={performMoveTo} onCancel={() => setMoveToTarget(null)} />
+      {editMenuOpen && (
+        <>
+          <div onClick={() => setEditMenuOpen(false)} onContextMenu={(e) => { e.preventDefault(); setEditMenuOpen(false); }} style={{ position: "fixed", inset: 0, zIndex: 99998 }} />
+          <div style={{ position: "fixed", left: editMenuPos.left, top: editMenuPos.top, background: COLORS.panel, border: "1px solid " + COLORS.border, borderRadius: 4, boxShadow: "0 4px 16px rgba(0,0,0,0.6)", zIndex: 99999, minWidth: 200, padding: "4px 0" }}>
+            <MenuItem label="↩ Undo" hint="Ctrl+Z" disabled={!canUndo} onClick={() => { setEditMenuOpen(false); undo(); }} />
+            <MenuItem label="↪ Redo" hint="Ctrl+X" disabled={!canRedo} onClick={() => { setEditMenuOpen(false); redo(); }} />
+          </div>
+        </>
+      )}
       {fileMenuOpen && (
         <>
           <div onClick={() => setFileMenuOpen(false)} onContextMenu={(e) => { e.preventDefault(); setFileMenuOpen(false); }} style={{ position: "fixed", inset: 0, zIndex: 99998 }} />
@@ -3607,24 +4450,32 @@ function ResizeHandle({ onStart }) {
 function RotateHandle({ onStart }) {
   return (
     <>
-      <div style={{ position: "absolute", left: "50%", top: -22, width: 1, height: 18, background: COLORS.accent, transform: "translateX(-50%)" }} />
+      <div style={{ position: "absolute", left: "50%", top: -26, width: 1, height: 22, background: COLORS.accent, transform: "translateX(-50%)", pointerEvents: "none" }} />
       <div
         onMouseDown={onStart}
-        title="Drag to rotate"
+        title="Drag to rotate — hold Shift to snap to 15°"
         style={{
           position: "absolute",
           left: "50%",
-          top: -30,
-          width: 12,
-          height: 12,
-          marginLeft: -6,
+          top: -42,
+          width: 18,
+          height: 18,
+          marginLeft: -9,
           borderRadius: "50%",
           background: COLORS.accent,
-          border: "1px solid #fff",
+          border: "2px solid #fff",
+          boxShadow: "0 1px 4px rgba(0,0,0,0.5)",
+          color: "#fff",
+          fontSize: 12,
+          lineHeight: "14px",
+          textAlign: "center",
           cursor: "grab",
           pointerEvents: "auto",
+          userSelect: "none",
         }}
-      />
+      >
+        ↻
+      </div>
     </>
   );
 }
@@ -3671,8 +4522,10 @@ function ScreenGuiOverlay({ elements, selectedExtra, selectExtra, setExtraProp, 
       }
       const rt = rotateRef.current;
       if (rt) {
-        const angle = (Math.atan2(e.clientY - rt.centerY, e.clientX - rt.centerX) * 180) / Math.PI + 90;
-        setExtraProp(rt.service, rt.id, "rotation", Math.round(angle));
+        let angle = (Math.atan2(e.clientY - rt.centerY, e.clientX - rt.centerX) * 180) / Math.PI + 90;
+        if (e.shiftKey) angle = Math.round(angle / 15) * 15;
+        angle = ((((Math.round(angle) + 180) % 360) + 360) % 360) - 180;
+        setExtraProp(rt.service, rt.id, "rotation", angle);
       }
     };
     const onUp = () => {
@@ -4077,7 +4930,7 @@ function Canvas2D({ elements, camera, setCamera, cameraSelected, onSelectCamera,
   );
 }
 
-function MenuItem({ label, onClick, disabled, danger }) {
+function MenuItem({ label, onClick, disabled, danger, hint }) {
   const [hover, setHover] = useState(false);
   return (
     <div
@@ -4090,9 +4943,13 @@ function MenuItem({ label, onClick, disabled, danger }) {
         color: disabled ? "#666" : danger ? "#e05555" : COLORS.text,
         background: hover && !disabled ? COLORS.btnActive : "transparent",
         whiteSpace: "nowrap",
+        display: "flex",
+        justifyContent: "space-between",
+        gap: 28,
       }}
     >
-      {label}
+      <span>{label}</span>
+      {hint && <span style={{ color: disabled ? "#555" : COLORS.textMuted, fontSize: 11 }}>{hint}</span>}
     </div>
   );
 }
